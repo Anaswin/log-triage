@@ -32,10 +32,10 @@ brand new error shape.
 ```bash
 git clone https://github.com/Anaswin/log-triage.git
 cd log-triage
-./run.sh
+bash run.sh
 ```
 
-`run.sh` creates a virtualenv, installs dependencies, generates 90 minutes of sample logs, loads
+`run.sh` (run it with `bash run.sh` if the clone did not keep its executable bit) creates a virtualenv, installs dependencies, generates 90 minutes of sample logs, loads
 them, and serves the dashboard on <http://127.0.0.1:8000>. The seed only runs when
 `data/logtriage.db` is missing, so restarting does not duplicate anything.
 
