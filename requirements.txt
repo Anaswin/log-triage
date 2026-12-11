@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn>=0.27
+sqlalchemy>=2.0
+httpx>=0.27
+# Only needed if you point DATABASE_URL at Postgres:
+# psycopg[binary]>=3.1
