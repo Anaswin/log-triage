@@ -521,13 +521,16 @@ def detect(
     extra event, and the min_count floor stops single events alerting.
     """
     now = now or utcnow()
-    window_start = floor_to(now, window_seconds)
+    # A rolling window rather than a fixed 5-minute bucket: with bucketed
+    # windows the detector is blind for the first seconds of every window,
+    # because the new bucket starts empty. Rolling always judges a full window.
+    window_start = now - timedelta(seconds=window_seconds)
     baseline_start = window_start - timedelta(seconds=window_seconds * baseline_windows)
 
     with db.session() as session:
         rows = session.execute(
             select(Event.template_hash, Event.ts).where(
-                Event.ts >= baseline_start,
+                Event.ts > baseline_start,
                 Event.ts <= now,
                 Event.level.in_(ERROR_LEVELS),
             )
@@ -606,13 +609,16 @@ def summarise(kind: str, service: str, template: str, count: int, mean: float, z
 def persist_findings(db: Database, findings: Iterable[Finding], notify: bool = True) -> list[Alert]:
     """Store new alerts, skipping any we already raised for the same window."""
     saved: list[Alert] = []
+    # Rolling windows move every scan, so dedupe on "raised for this template in
+    # the last window" rather than on an exact window start.
+    since = utcnow() - timedelta(seconds=WINDOW_SECONDS)
     with db.session() as session:
         for finding in findings:
             exists = session.execute(
                 select(Alert.id).where(
                     Alert.template_hash == finding.template_hash,
-                    Alert.window_start == finding.window_start,
                     Alert.kind == finding.kind,
+                    Alert.created_at >= since,
                 )
             ).first()
             if exists:
@@ -682,6 +688,79 @@ def deliver(alert: Alert) -> tuple[str, bool]:
 def run_detection(db: Database, notify: bool = True, now: datetime | None = None) -> list[Alert]:
     findings = detect(db, now=now)
     return persist_findings(db, findings, notify=notify)
+
+
+# ---------------------------------------------------------------------------
+# 7b. queries - shared by the API and the tests
+# ---------------------------------------------------------------------------
+
+
+def query_templates(
+    db: Database,
+    q: str | None = None,
+    level: str | None = None,
+    service: str | None = None,
+    sort: str = "volume",
+    limit: int = 100,
+) -> tuple[list[Template], int, int]:
+    """Filtered template list plus (matching count, total count).
+
+    Kept out of the route handler so the filters can be tested against a real
+    database without going through HTTP.
+    """
+    filters = []
+    if q and q.strip():
+        filters.append(Template.template.ilike(f"%{q.strip()}%"))
+    if level and level.strip():
+        key = level.strip().lower()
+        if key in ("error", "errors"):
+            filters.append(Template.level.in_(ERROR_LEVELS))
+        else:
+            filters.append(Template.level == key.upper())
+    if service and service.strip():
+        filters.append(Template.service == service.strip())
+
+    order = {
+        "volume": desc(Template.count),
+        "recent": desc(Template.last_seen),
+        "name": Template.template.asc(),
+    }.get(sort, desc(Template.count))
+
+    with db.session() as session:
+        rows = session.execute(
+            select(Template).where(*filters).order_by(order).limit(limit)
+        ).scalars().all()
+        matching = session.execute(select(func.count()).select_from(Template).where(*filters)).scalar_one()
+        total = session.execute(select(func.count()).select_from(Template)).scalar_one()
+    return list(rows), int(matching), int(total)
+
+
+def service_summary(db: Database) -> list[dict]:
+    """Every service we have seen, with how many templates and events it has."""
+    with db.session() as session:
+        rows = session.execute(
+            select(Template.service, func.count(), func.coalesce(func.sum(Template.count), 0))
+            .group_by(Template.service)
+            .order_by(desc(func.coalesce(func.sum(Template.count), 0)))
+        ).all()
+    return [{"service": service, "templates": int(templates), "events": int(events)} for service, templates, events in rows]
+
+
+def template_series(db: Database, template_hash: str, minutes: int = 60, now: datetime | None = None) -> list[dict]:
+    """Per-minute event counts for one template, so the drawer can show its shape."""
+    now = now or utcnow()
+    start = floor_to(now - timedelta(minutes=minutes), 60)
+    with db.session() as session:
+        stamps = session.execute(
+            select(Event.ts).where(Event.template_hash == template_hash, Event.ts >= start)
+        ).scalars().all()
+
+    buckets = {start + timedelta(minutes=index): 0 for index in range(minutes + 1)}
+    for stamp in stamps:
+        key = floor_to(stamp, 60)
+        if key in buckets:
+            buckets[key] += 1
+    return [{"minute": iso(minute), "count": count} for minute, count in sorted(buckets.items())]
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +850,8 @@ def api_overview(minutes: int = Query(60, ge=5, le=1440), top: int = Query(8, ge
         template_count = session.execute(select(func.count()).select_from(Template)).scalar_one()
         alert_count = session.execute(select(func.count()).select_from(Alert)).scalar_one()
 
+    services = service_summary(db)
+
     top_templates = []
     for template_hash, count in top_rows:
         row = template_rows.get(template_hash)
@@ -797,6 +878,7 @@ def api_overview(minutes: int = Query(60, ge=5, le=1440), top: int = Query(8, ge
             for minute, point in sorted(series.items())
         ],
         "top_templates": top_templates,
+        "services": services,
         "alerts": [alert_json(alert) for alert in alerts],
         "detection": {
             "window_seconds": WINDOW_SECONDS,
@@ -809,14 +891,14 @@ def api_overview(minutes: int = Query(60, ge=5, le=1440), top: int = Query(8, ge
 
 
 @app.get("/api/templates")
-def api_templates(limit: int = Query(50, ge=1, le=500), q: str | None = None, level: str | None = None) -> dict:
-    with db.session() as session:
-        query = select(Template).order_by(desc(Template.count)).limit(limit)
-        if q:
-            query = query.where(Template.template.ilike(f"%{q}%"))
-        if level:
-            query = query.where(Template.level == level.upper())
-        rows = session.execute(query).scalars().all()
+def api_templates(
+    limit: int = Query(100, ge=1, le=500),
+    q: str | None = None,
+    level: str | None = None,
+    service: str | None = None,
+    sort: str = Query("volume"),
+) -> dict:
+    rows, matching, total = query_templates(db, q=q, level=level, service=service, sort=sort, limit=limit)
     return {
         "templates": [
             {
@@ -829,7 +911,10 @@ def api_templates(limit: int = Query(50, ge=1, le=500), q: str | None = None, le
                 "last_seen": iso(row.last_seen),
             }
             for row in rows
-        ]
+        ],
+        "matching": matching,
+        "total": total,
+        "filters": {"q": q or "", "level": level or "", "service": service or "", "sort": sort},
     }
 
 
@@ -853,6 +938,7 @@ def api_template_detail(template_hash: str, limit: int = Query(20, ge=1, le=200)
         "count": row.count,
         "first_seen": iso(row.first_seen),
         "last_seen": iso(row.last_seen),
+        "series": template_series(db, template_hash, minutes=60),
         "examples": [{"ts": iso(event.ts), "message": event.message} for event in events],
     }
 
